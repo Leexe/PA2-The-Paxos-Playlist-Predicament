@@ -83,6 +83,8 @@ class PaxosNode:
             "ACCEPT": self.handle_accept,
             "ACCEPTED": self.handle_accepted,
             "DECIDE": self.handle_decide,
+            "SYNC_REQUEST": self.handle_sync_request,
+            "SYNC_REPLY": self.handle_sync_reply,
         }
 
         # Create this node's playlist, change log, and message log at startup.
@@ -137,6 +139,47 @@ class PaxosNode:
         })
         return True
 
+    async def request_sync(self) -> None:
+        """Ask the other nodes for decided entries starting at the first missing log index."""
+        request = {
+            "type": "SYNC_REQUEST",
+            "from_index": len(self.changelog),
+        }
+        sends = []
+        for peer_id in self.node_addresses:
+            if peer_id != self.node_id:
+                sends.append(self.send_message(peer_id, request))
+        await asyncio.gather(*sends)
+
+    async def sync_loop(self) -> None:
+        """Keep requesting missing decisions in the background while the node is running."""
+        while True:
+            if not self.paused:
+                await self.request_sync()
+            await asyncio.sleep(10)
+
+    async def handle_sync_request(self, message: dict) -> None:
+        """Reply with decided entries starting at the requesting node's missing index."""
+        entries = []
+        for log_index in sorted(self.decided):
+            if log_index >= message["from_index"]:
+                op, song = self.decided[log_index]
+                entries.append([log_index, op, song])
+
+        reply = {
+            "type": "SYNC_REPLY",
+            "entries": entries,
+        }
+        await self.send_message(message["sender"], reply)
+
+    async def handle_sync_reply(self, message: dict) -> None:
+        """Merge a peer's decided entries using the normal ordered decision handler."""
+        for log_index, op, song in message["entries"]:
+            await self.handle_decide({
+                "log_index": log_index,
+                "O": (op, song),
+            })
+
     async def handle_command(self, request: dict) -> dict:
         """Handle one client command and return a JSON-serializable result."""
         command = request["command"]
@@ -153,6 +196,7 @@ class PaxosNode:
 
         if command == "RESUME":
             self.paused = False
+            await self.request_sync()
             return {"ok": True, "status": "resumed"}
 
         return {"ok": False, "status": "unknown_command"}
@@ -277,15 +321,17 @@ class PaxosNode:
         return message
 
     async def handle_message(self, message: dict) -> None:
-        """Record a received protocol ballot and run the registered message handler."""
+        """Record a Paxos ballot when present and run the registered message handler."""
         if self.paused:
             return
 
-        log_index = message["log_index"]
-        ballot = message["ballot_num"]
-        self.highest_seen_ballots[log_index] = max(
-            self.highest_seen_ballots.get(log_index, 0), ballot
-        )
+        # Synchronization messages request decided entries without starting a ballot.
+        if "ballot_num" in message:
+            log_index = message["log_index"]
+            ballot = message["ballot_num"]
+            self.highest_seen_ballots[log_index] = max(
+                self.highest_seen_ballots.get(log_index, 0), ballot
+            )
 
         handler = self.message_handlers.get(message["type"])
         if handler is not None:
@@ -539,7 +585,7 @@ class PaxosNode:
 
 
 async def main() -> None:
-    """Create the selected student node and run its protocol and command listeners."""
+    """Create the selected node and run its listeners and background synchronization."""
     parser = argparse.ArgumentParser(description="Run one student playlist node.")
     parser.add_argument("node", type=int, help="Student node ID (1-5).")
     args = parser.parse_args()
@@ -551,10 +597,11 @@ async def main() -> None:
     node = PaxosNode(args.node, node_addresses)
     command_address = ("127.0.0.1", 6000 + args.node)
 
-    # Both listeners share the event loop so commands and protocol messages can overlap.
+    # Listeners and background synchronization share the event loop.
     await asyncio.gather(
         node.start_server(),
         node.start_command_server(command_address),
+        node.sync_loop(),
     )
 
 
