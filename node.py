@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import json
 import random
@@ -71,12 +72,22 @@ class PaxosNode:
 
         # Keep references to receive tasks until their connections have been processed.
         self.receive_tasks: set[asyncio.Task] = set()
+        self.command_tasks: set[asyncio.Task] = set()
 
         # Map message types to the asynchronous Paxos handlers as they are added.
         self.message_handlers = {
             "PREPARE": self.handle_prepare,
             "PROMISE": self.handle_promise,
+            "VOTE_REQUEST": self.handle_vote_request,
+            "VOTE_REPLY": self.handle_vote_reply,
+            "ACCEPT": self.handle_accept,
+            "ACCEPTED": self.handle_accepted,
+            "DECIDE": self.handle_decide,
         }
+
+        # Create this node's playlist, change log, and message log at startup.
+        self.write_output_files()
+        open(f"messages_{self.node_id}.log", "a", encoding="utf-8").close()
 
     def next_ballot(self, log_index: int) -> int:
         """Generate and remember a unique ballot above any seen for this log index."""
@@ -126,6 +137,56 @@ class PaxosNode:
         })
         return True
 
+    async def handle_command(self, request: dict) -> dict:
+        """Handle one client command and return a JSON-serializable result."""
+        command = request["command"]
+
+        if command in ("ADD", "DELETE"):
+            started = await self.propose_song(request["song"], command)
+            if started:
+                return {"ok": True, "status": "started"}
+            return {"ok": False, "status": "rejected"}
+
+        if command == "PAUSE":
+            self.paused = True
+            return {"ok": True, "status": "paused"}
+
+        if command == "RESUME":
+            self.paused = False
+            return {"ok": True, "status": "resumed"}
+
+        return {"ok": False, "status": "unknown_command"}
+
+    async def handle_command_connection(self, connection: socket.socket) -> None:
+        """Read one client command, execute it, and send its delayed JSON reply."""
+        with connection:
+            connection.setblocking(False)
+            loop = asyncio.get_running_loop()
+            data = bytearray()
+
+            try:
+                while b"\n" not in data:
+                    chunk = await loop.sock_recv(connection, 4096)
+                    if not chunk:
+                        return
+                    data.extend(chunk)
+            except OSError:
+                return
+
+            request = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+            # Client connections use ID 0 in this node's message log.
+            self.log_message("<--", 0, {"type": "COMMAND", **request})
+            reply = await self.handle_command(request)
+
+            # Administrative replies remain available while protocol traffic is paused.
+            await asyncio.sleep(random.uniform(3, 6))
+            payload = (json.dumps(reply) + "\n").encode("utf-8")
+            try:
+                await loop.sock_sendall(connection, payload)
+            except OSError:
+                return
+            self.log_message("-->", 0, {"type": "COMMAND_REPLY", **reply})
+
     def log_message(self, direction: str, peer_id: int, message: dict) -> None:
         """Append a sent (-->) or received (<--) message to this node's message log."""
         fields = []
@@ -140,6 +201,16 @@ class PaxosNode:
         line = f"{self.node_id} {direction} {peer_id}: {message['type']:<14} {'   '.join(fields)}\n"
         with open(f"messages_{self.node_id}.log", "a", encoding="utf-8") as log_file:
             log_file.write(line)
+
+    def write_output_files(self) -> None:
+        """Write the sorted playlist and applied change log to this node's output files."""
+        with open(f"playlist_{self.node_id}.txt", "w", encoding="utf-8") as playlist_file:
+            for song in sorted(self.playlist):
+                playlist_file.write(f"{song}\n")
+
+        with open(f"changes_{self.node_id}.log", "w", encoding="utf-8") as changes_file:
+            for index, (op, song) in enumerate(self.changelog):
+                changes_file.write(f"{index} {op} {song}\n")
 
     async def send_message(self, peer_id: int, message: dict) -> None:
         """Send a JSON message over TCP after an independent random 3-6 second delay."""
@@ -289,6 +360,132 @@ class PaxosNode:
             "O": proposal["operation"],
         })
 
+    async def handle_vote_request(self, message: dict) -> None:
+        """Reply to a vote request with this node's preference-based YES or NO vote."""
+        op, song = message["O"]
+        reply = {
+            "type": "VOTE_REPLY",
+            "ballot_num": message["ballot_num"],
+            "log_index": message["log_index"],
+            "O": (op, song),
+            "vote": get_vote(self.node_id, song, op),
+        }
+        await self.send_message(message["sender"], reply)
+
+    async def handle_vote_reply(self, message: dict) -> None:
+        """Count distinct votes, broadcasting ACCEPT after three YES votes or aborting after three NO votes."""
+        log_index = message["log_index"]
+        ballot = message["ballot_num"]
+        proposal = self.active_proposals.get(log_index)
+
+        # Count votes only for the current ballot, candidate, and voting phase.
+        if proposal is None or proposal["ballot_num"] != ballot or proposal["phase"] != "VOTE":
+            return
+        if tuple(message["O"]) != proposal["operation"]:
+            return
+
+        sender = message["sender"]
+        if sender in proposal["yes_votes"] or sender in proposal["no_votes"]:
+            return
+
+        if message["vote"] == "YES":
+            proposal["yes_votes"].add(sender)
+        else:
+            proposal["no_votes"].add(sender)
+
+        if len(proposal["yes_votes"]) < 3 and len(proposal["no_votes"]) < 3:
+            return
+
+        proposal["vote_timer"].cancel()
+        proposal["vote_timer"] = None
+
+        if len(proposal["yes_votes"]) >= 3:
+            # End voting before awaiting the broadcast so later votes cannot restart it.
+            proposal["phase"] = "ACCEPT"
+            await self.broadcast_message({
+                "type": "ACCEPT",
+                "ballot_num": ballot,
+                "log_index": log_index,
+                "O": proposal["operation"],
+            })
+        else:
+            proposal["phase"] = "ABORTED"
+            del self.active_proposals[log_index]
+            print(f"Node {self.node_id}: three NO votes at log index {log_index}", flush=True)
+
+    async def handle_accept(self, message: dict) -> None:
+        """Record an ACCEPT allowed by the promised ballot and send an ACCEPTED reply."""
+        log_index = message["log_index"]
+        ballot = message["ballot_num"]
+        if ballot < self.promised_ballots.get(log_index, 0):
+            return
+
+        operation = tuple(message["O"])
+
+        # Update all acceptor state before awaiting the reply.
+        self.promised_ballots[log_index] = ballot
+        self.accepted_ballots[log_index] = ballot
+        self.accepted_operations[log_index] = operation
+
+        reply = {
+            "type": "ACCEPTED",
+            "ballot_num": ballot,
+            "log_index": log_index,
+            "O": operation,
+        }
+        await self.send_message(message["sender"], reply)
+
+    async def handle_accepted(self, message: dict) -> None:
+        """Collect four matching ACCEPTED replies and broadcast DECIDE once."""
+        log_index = message["log_index"]
+        ballot = message["ballot_num"]
+        proposal = self.active_proposals.get(log_index)
+
+        if proposal is None or proposal["ballot_num"] != ballot or proposal["phase"] != "ACCEPT":
+            return
+        if tuple(message["O"]) != proposal["operation"]:
+            return
+
+        proposal["accepted_by"].add(message["sender"])
+        if len(proposal["accepted_by"]) < 4:
+            return
+
+        # Record the DECIDE phase before awaiting the broadcast.
+        proposal["phase"] = "DECIDE"
+        await self.broadcast_message({
+            "type": "DECIDE",
+            "ballot_num": ballot,
+            "log_index": log_index,
+            "O": proposal["operation"],
+        })
+
+    async def handle_decide(self, message: dict) -> None:
+        """Record a final decision, finish the local attempt, and apply decisions in order."""
+        log_index = message["log_index"]
+        operation = tuple(message["O"])
+
+        # Each decided index is final; repeated DECIDE messages leave it unchanged.
+        if log_index in self.decided:
+            return
+        self.decided[log_index] = operation
+
+        proposal = self.active_proposals.pop(log_index, None)
+        if proposal is not None:
+            if proposal["vote_timer"] is not None:
+                proposal["vote_timer"].cancel()
+
+        # Apply the consecutive decided prefix, leaving later entries buffered until gaps close.
+        while len(self.changelog) in self.decided:
+            next_operation = self.decided[len(self.changelog)]
+            op, song = next_operation
+            if op == "ADD":
+                self.playlist.add(song)
+            else:
+                self.playlist.remove(song)
+            self.changelog.append(next_operation)
+
+        self.write_output_files()
+
     async def start_server(self) -> None:
         """Listen on this node's address and receive connections concurrently."""
         loop = asyncio.get_running_loop()
@@ -317,3 +514,49 @@ class PaxosNode:
                 for proposal in self.active_proposals.values():
                     if proposal["vote_timer"] is not None:
                         proposal["vote_timer"].cancel()
+
+    async def start_command_server(self, address: tuple[str, int]) -> None:
+        """Listen for concurrent client commands, including commands sent while paused."""
+        loop = asyncio.get_running_loop()
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(address)
+            server.listen()
+            server.setblocking(False)
+            print(f"Node {self.node_id} command listener on {address}", flush=True)
+
+            try:
+                while True:
+                    connection, _ = await loop.sock_accept(server)
+                    task = asyncio.create_task(self.handle_command_connection(connection))
+                    self.command_tasks.add(task)
+                    task.add_done_callback(self.command_tasks.discard)
+            finally:
+                for task in self.command_tasks:
+                    task.cancel()
+                await asyncio.gather(*self.command_tasks, return_exceptions=True)
+
+
+async def main() -> None:
+    """Create the selected student node and run its protocol and command listeners."""
+    parser = argparse.ArgumentParser(description="Run one student playlist node.")
+    parser.add_argument("node", type=int, help="Student node ID (1-5).")
+    args = parser.parse_args()
+
+    node_addresses = {}
+    for node_id in range(1, 6):
+        node_addresses[node_id] = ("127.0.0.1", 5000 + node_id)
+
+    node = PaxosNode(args.node, node_addresses)
+    command_address = ("127.0.0.1", 6000 + args.node)
+
+    # Both listeners share the event loop so commands and protocol messages can overlap.
+    await asyncio.gather(
+        node.start_server(),
+        node.start_command_server(command_address),
+    )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
