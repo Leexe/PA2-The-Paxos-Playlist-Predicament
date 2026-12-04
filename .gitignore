@@ -1,0 +1,13 @@
+# Generated output and log files
+*.txt
+*.log
+
+# Runtime PID tracking
+.node_pids
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# macOS metadata
+.DS_Store

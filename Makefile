@@ -13,11 +13,11 @@ start:
 	@sleep 0.5
 
 add:
-	@test -n "$(NODE)" -a -n "$(SONG)" || { echo "Usage: make add NODE=<1-5> SONG=<5-digit-song>"; exit 1; }
+	@test -n "$(NODE)" && test -n "$(SONG)" || { echo "Usage: make add NODE=<1-5> SONG=<5-digit-song>"; exit 1; }
 	$(PYTHON) client.py add $(NODE) $(SONG)
 
 delete:
-	@test -n "$(NODE)" -a -n "$(SONG)" || { echo "Usage: make delete NODE=<1-5> SONG=<5-digit-song>"; exit 1; }
+	@test -n "$(NODE)" && test -n "$(SONG)" || { echo "Usage: make delete NODE=<1-5> SONG=<5-digit-song>"; exit 1; }
 	$(PYTHON) client.py delete $(NODE) $(SONG)
 
 pause:

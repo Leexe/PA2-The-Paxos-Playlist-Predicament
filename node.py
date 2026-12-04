@@ -153,10 +153,11 @@ class PaxosNode:
 
     async def sync_loop(self) -> None:
         """Keep requesting missing decisions in the background while the node is running."""
-        while True:
-            if not self.paused:
-                await self.request_sync()
-            await asyncio.sleep(10)
+        # while True:
+        #     if not self.paused:
+        #         await self.request_sync()
+            # await asyncio.sleep(10)  
+        return
 
     async def handle_sync_request(self, message: dict) -> None:
         """Reply with decided entries starting at the requesting node's missing index."""
