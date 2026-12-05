@@ -224,7 +224,7 @@ class PaxosNode:
             reply = await self.handle_command(request)
 
             # Administrative replies remain available while protocol traffic is paused.
-            await asyncio.sleep(random.uniform(3, 6))
+            await asyncio.sleep(random.uniform(2, 3))
             payload = (json.dumps(reply) + "\n").encode("utf-8")
             try:
                 await loop.sock_sendall(connection, payload)
@@ -258,7 +258,7 @@ class PaxosNode:
                 changes_file.write(f"{index} {op} {song}\n")
 
     async def send_message(self, peer_id: int, message: dict) -> None:
-        """Send a JSON message over TCP after an independent random 3-6 second delay."""
+        """Send a JSON message over TCP after an independent random 2-3 second delay."""
         if self.paused:
             return
 
@@ -266,7 +266,7 @@ class PaxosNode:
         message = {**message, "sender": self.node_id}
         payload = (json.dumps(message) + "\n").encode("utf-8")
 
-        await asyncio.sleep(random.uniform(3, 6))
+        await asyncio.sleep(random.uniform(2, 3))
         if self.paused:
             return
 
